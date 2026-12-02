@@ -24,8 +24,9 @@ import sources
 WEBHOOK_URL = os.environ.get("DISCORD_WEBHOOK_URL", "")
 DRY_RUN = os.environ.get("DRY_RUN") == "1"
 MAX_AGE_HOURS = int(os.getenv("MAX_AGE_HOURS", "24"))
-# GitHub sometimes skips scheduled runs for hours; anything over this waits for the next run
-MAX_POSTS_PER_RUN = int(os.getenv("MAX_POSTS_PER_RUN", "150"))
+# each run spreads its posts over this many minutes, never closer together than MIN_GAP_SECONDS
+POST_WINDOW_MINUTES = int(os.getenv("POST_WINDOW_MINUTES", "60"))
+MIN_GAP_SECONDS = int(os.getenv("MIN_GAP_SECONDS", "180"))
 TITLE_DEDUPE_HOURS = 72
 TITLE_SIMILARITY = 0.82
 SEEN_KEEP_DAYS = 10
@@ -252,28 +253,11 @@ def send(payload: dict) -> bool:
     return False
 
 
-def post(items: list[dict]) -> list[dict]:
-    """Posts items in order; returns the ones that went out (or were permanently rejected)."""
-    done = []
-    batch = []
-
-    def flush():
-        if batch and send({"embeds": [build_embed(i) for i in batch]}):
-            done.extend(batch)
-        batch.clear()
-
-    for item in items:
-        if item["kind"] == "trailer":
-            # a bare YouTube link makes Discord show a playable video
-            flush()
-            if send({"content": f"**{item['source']} · Trailer**\n{item['link']}"}):
-                done.append(item)
-        else:
-            batch.append(item)
-            if len(batch) == 10:  # Discord's per-message embed limit
-                flush()
-    flush()
-    return done
+def payload_for(item: dict) -> dict:
+    if item["kind"] == "trailer":
+        # a bare YouTube link makes Discord show a playable video
+        return {"content": f"**{item['source']} · Trailer**\n{item['link']}"}
+    return {"embeds": [build_embed(item)]}
 
 
 def main() -> None:
@@ -316,25 +300,39 @@ def main() -> None:
         item["_norm"] = norm
         to_post.append(item)
 
-    if len(to_post) > MAX_POSTS_PER_RUN:
-        # left unmarked, so the newer ones go out next run instead of being dropped
-        log.info("posting the oldest %d of %d new items now", MAX_POSTS_PER_RUN, len(to_post))
-        to_post = to_post[:MAX_POSTS_PER_RUN]
-
-    posted = post(to_post)
-    for item in posted:
-        seen[item["id"]] = now
-        titles[item["_norm"]] = now
-        log.info("posted [%s · %s] %s", item["source"], item["kind"], item["title"])
-
     # items too old to post never need re-checking
     for item in fresh:
         if item["ts"] < cutoff:
             seen[item["id"]] = now
 
+    # GitHub runs the bot only every few hours, so spread this run's stories evenly
+    # across the posting window instead of dumping them all at once
+    window = POST_WINDOW_MINUTES * 60
+    gap = max(MIN_GAP_SECONDS, window / max(len(to_post), 1))
+    fits = int(window // gap) + 1
+    if len(to_post) > fits:
+        # left unmarked, so they go out next run instead of being dropped
+        log.info("posting the oldest %d of %d new items this run", fits, len(to_post))
+        to_post = to_post[:fits]
+    log.info("posting %d items, one every %d seconds", len(to_post), gap)
+
     save_json(SEEN_FILE, seen)
+    posted = 0
+    for i, item in enumerate(to_post):
+        if i:
+            time.sleep(0 if DRY_RUN else gap)
+        if not send(payload_for(item)):
+            continue
+        posted += 1
+        seen[item["id"]] = time.time()
+        titles[item["_norm"]] = time.time()
+        # saved after every post, so a cancelled run never re-posts what already went out
+        save_json(SEEN_FILE, seen)
+        save_json(TITLES_FILE, titles)
+        log.info("posted [%s · %s] %s", item["source"], item["kind"], item["title"])
+
     save_json(TITLES_FILE, titles)
-    log.info("done: %d posted, %d new candidates", len(posted), len(candidates))
+    log.info("done: %d posted, %d new candidates", posted, len(candidates))
 
 
 if __name__ == "__main__":
