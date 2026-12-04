@@ -2,12 +2,14 @@ name: gaming-news
 
 on:
   schedule:
-    # off the busy :00/:15/:30/:45 marks, which GitHub drops most often
+    # backup only: GitHub throttles this schedule to about once a day, so each run
+    # starts the next one itself (last step); this restarts the chain if it ever stops
     - cron: "4,19,34,49 * * * *"
   workflow_dispatch:
 
 permissions:
   contents: write
+  actions: write
 
 concurrency:
   group: gaming-news
@@ -19,6 +21,8 @@ jobs:
     # the bot spreads its posts over up to 60 minutes
     timeout-minutes: 80
     steps:
+      - run: echo "STARTED=$(date +%s)" >> "$GITHUB_ENV"
+
       - uses: actions/checkout@v5
 
       - uses: actions/setup-python@v6
@@ -45,3 +49,14 @@ jobs:
             git pull --rebase
             git push
           fi
+
+      # starts the next run 15 minutes after this one started (or right away if this
+      # one took longer); the concurrency group keeps it to one run at a time
+      - name: Start next run
+        if: success() || failure()
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          wait=$(( 900 - ($(date +%s) - STARTED) ))
+          if [ "$wait" -gt 0 ]; then sleep "$wait"; fi
+          gh workflow run bot.yml --ref main -R "$GITHUB_REPOSITORY"
